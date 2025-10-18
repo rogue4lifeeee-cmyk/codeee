@@ -1,0 +1,1379 @@
+from imaplib import Commands
+import discord
+import json
+import os
+from datetime import datetime
+import io
+from discord.ext import commands
+from discord import SlashCommandOptionType 
+
+
+
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+intents.guilds = True
+
+bot = commands.Bot(command_prefix="$", intents=intents)
+
+TICKET_EMOJI = "🎫"
+CONFIG_FILE = "config.json"
+AUTHORIZED_USERS = [1403122838122004513, 1228788867612676237, 1276954794015330304]
+BOT_OWNER = 1403122838122004513
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            return json.load(f)
+    return {}
+
+def save_config(config):
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f, indent=4)
+
+def is_owner(user_id):
+    return user_id == BOT_OWNER
+
+def can_use_command(user, guild_id, claim_role):
+    """Check if user can use staff commands (owner bypass or has permissions)"""
+    if is_owner(user.id):
+        return True
+    
+    if not claim_role:
+        return False
+    
+    if claim_role in user.roles:
+        return True
+    
+    for role in user.roles:
+        if role.position > claim_role.position:
+            return True
+    
+    return False
+
+config = load_config()
+
+@bot.event
+async def on_ready():
+    print(f'Bot is ready! Logged in as {bot.user}')
+    print(f'Bot ID: {bot.user.id}')
+    print(f'Bot Owner: {BOT_OWNER}')
+    bot.add_view(TicketPanelView())
+    bot.add_view(InitialTicketView())
+    bot.add_view(HireView()) # type:ignore
+
+# ============= SETUP COMMAND =============
+@bot.slash_command(name="setup", description="Set up the ticket system for this server")
+async def setup_slash(
+    ctx: discord.ApplicationContext,
+    category: discord.Option(discord.CategoryChannel, "The category where ticket channels will be created"), # type: ignore
+    staff_role: discord.Option(discord.Role, "The role that can manage tickets") # type: ignore
+):
+    await setup_function(ctx, category, staff_role)
+
+@bot.command(name="setup")
+async def setup_prefix(ctx, category: discord.CategoryChannel, staff_role: discord.Role):
+    await setup_function(ctx, category, staff_role)
+
+async def setup_function(ctx, category, staff_role):
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config:
+        config[guild_id] = {}
+    
+    config[guild_id]['category_id'] = category.id
+    config[guild_id]['staff_role_id'] = staff_role.id
+    if 'panels' not in config[guild_id]:
+        config[guild_id]['panels'] = []
+    save_config(config)
+    
+    embed = discord.Embed(
+        title="✅ Ticket System Setup Complete",
+        description=f"**Category:** {category.mention}\n**Staff Role:** {staff_role.mention}",
+        color=discord.Color.green()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= SETCLAIMROLE COMMAND =============
+@bot.slash_command(name="setclaimrole", description="Set the role that can see and claim tickets")
+async def set_claim_role_slash(
+    ctx: discord.ApplicationContext,
+    role: discord.Option(discord.Role, "The role that can see and claim tickets (and roles above it)") # type: ignore
+):
+    await set_claim_role_function(ctx, role)
+
+@bot.command(name="setclaimrole")
+async def set_claim_role_prefix(ctx, role: discord.Role):
+    await set_claim_role_function(ctx, role)
+
+async def set_claim_role_function(ctx, role):
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config:
+        config[guild_id] = {}
+    
+    config[guild_id]['claim_role_id'] = role.id
+    save_config(config)
+    
+    embed = discord.Embed(
+        title="✅ Claim Role Set",
+        description=f"**Claim Role:** {role.mention}\n\nThis role (and roles above it) can now see and claim tickets.\nThey will be pinged when tickets are created.",
+        color=discord.Color.green()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= ADDCLAIMROLE COMMAND =============
+@bot.slash_command(name="addclaimrole", description="Add additional roles that can claim tickets")
+async def add_claim_role_slash(
+    ctx: discord.ApplicationContext,
+    role: discord.Option(discord.Role, "Additional role that can claim tickets") # type: ignore
+):
+    await add_claim_role_function(ctx, role)
+
+@bot.command(name="addclaimrole")
+async def add_claim_role_prefix(ctx, role: discord.Role):
+    await add_claim_role_function(ctx, role)
+
+async def add_claim_role_function(ctx, role):
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config:
+        config[guild_id] = {}
+    
+    if 'additional_claim_roles' not in config[guild_id]:
+        config[guild_id]['additional_claim_roles'] = []
+    
+    if role.id in config[guild_id]['additional_claim_roles']:
+        msg = f"❌ {role.mention} is already in the claim roles list!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    config[guild_id]['additional_claim_roles'].append(role.id)
+    save_config(config)
+    
+    embed = discord.Embed(
+        title="✅ Additional Claim Role Added",
+        description=f"**Role Added:** {role.mention}\n\nThis role can now see and claim tickets, and will be pinged when tickets are created.",
+        color=discord.Color.green()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= REMOVECLAIMROLE COMMAND =============
+@bot.slash_command(name="removeclaimrole", description="Remove a role from additional claim roles")
+async def remove_claim_role_slash(
+    ctx: discord.ApplicationContext,
+    role: discord.Option(discord.Role, "Role to remove from claim roles") # type: ignore
+):
+    await remove_claim_role_function(ctx, role)
+
+@bot.command(name="removeclaimrole")
+async def remove_claim_role_prefix(ctx, role: discord.Role):
+    await remove_claim_role_function(ctx, role)
+
+async def remove_claim_role_function(ctx, role):
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config or 'additional_claim_roles' not in config[guild_id]:
+        msg = "❌ No additional claim roles have been set!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    if role.id not in config[guild_id]['additional_claim_roles']:
+        msg = f"❌ {role.mention} is not in the claim roles list!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    config[guild_id]['additional_claim_roles'].remove(role.id)
+    save_config(config)
+    
+    embed = discord.Embed(
+        title="✅ Claim Role Removed",
+        description=f"**Role Removed:** {role.mention}\n\nThis role can no longer claim tickets.",
+        color=discord.Color.green()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= LISTCLAIMROLES COMMAND =============
+@bot.slash_command(name="listclaimroles", description="List all roles that can claim tickets")
+async def list_claim_roles_slash(ctx: discord.ApplicationContext):
+    await list_claim_roles_function(ctx)
+
+@bot.command(name="listclaimroles")
+async def list_claim_roles_prefix(ctx):
+    await list_claim_roles_function(ctx)
+
+async def list_claim_roles_function(ctx):
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config:
+        msg = "❌ Ticket system not set up!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    embed = discord.Embed(
+        title="🎫 Claim Roles Configuration",
+        description="Here are all the roles that can claim tickets:",
+        color=discord.Color.blue()
+    )
+    
+    # Main claim role
+    if 'claim_role_id' in config[guild_id]:
+        main_role = ctx.guild.get_role(config[guild_id]['claim_role_id'])
+        if main_role:
+            embed.add_field(
+                name="📌 Main Claim Role",
+                value=f"{main_role.mention} (and all roles above it)",
+                inline=False
+            )
+    
+    # Additional claim roles
+    if 'additional_claim_roles' in config[guild_id] and config[guild_id]['additional_claim_roles']:
+        additional_roles = []
+        for role_id in config[guild_id]['additional_claim_roles']:
+            role = ctx.guild.get_role(role_id)
+            if role:
+                additional_roles.append(role.mention)
+        
+        if additional_roles:
+            embed.add_field(
+                name="➕ Additional Claim Roles",
+                value="\n".join(additional_roles),
+                inline=False
+            )
+    
+    if len(embed.fields) == 0:
+        embed.description = "❌ No claim roles have been configured yet!\nUse `/setclaimrole` to set the main claim role."
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+def get_all_claim_roles(guild, guild_id):
+    """Get all roles that can claim tickets"""
+    claim_roles = []
+    
+    # Get main claim role
+    if guild_id in config and 'claim_role_id' in config[guild_id]:
+        main_role = guild.get_role(config[guild_id]['claim_role_id'])
+        if main_role:
+            claim_roles.append(main_role)
+            # Add all roles above the main claim role
+            for role in guild.roles:
+                if role.position > main_role.position and role != guild.default_role:
+                    claim_roles.append(role)
+    
+    # Get additional claim roles
+    if guild_id in config and 'additional_claim_roles' in config[guild_id]:
+        for role_id in config[guild_id]['additional_claim_roles']:
+            role = guild.get_role(role_id)
+            if role and role not in claim_roles:
+                claim_roles.append(role)
+    
+    return claim_roles
+
+def user_can_claim(user, guild_id, claim_roles):
+    """Check if user has any of the claim roles"""
+    if is_owner(user.id):
+        return True
+    
+    for role in user.roles:
+        if role in claim_roles:
+            return True
+    
+    return False
+
+# ============= SETCHANNEL COMMAND =============
+@bot.slash_command(name="setchannel", description="Set the channel where transcripts will be sent")
+async def set_transcript_channel_slash(
+    ctx: discord.ApplicationContext,
+    channel: discord.Option(discord.TextChannel, "The channel where ticket transcripts will be sent") # type: ignore
+):
+    await set_transcript_channel_function(ctx, channel)
+
+@bot.command(name="setchannel")
+async def set_transcript_channel_prefix(ctx, channel: discord.TextChannel):
+    await set_transcript_channel_function(ctx, channel)
+
+async def set_transcript_channel_function(ctx, channel):
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config:
+        config[guild_id] = {}
+    
+    config[guild_id]['transcript_channel_id'] = channel.id
+    save_config(config)
+    
+    embed = discord.Embed(
+        title="✅ Transcript Channel Set",
+        description=f"**Transcript Channel:** {channel.mention}\n\nTicket transcripts will now be sent to this channel when tickets are closed.",
+        color=discord.Color.green()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= SETHIREROLE COMMAND =============
+@bot.slash_command(name="sethirerole", description="Set the role that gets assigned when someone joins via $hire command")
+async def set_hire_role_slash(
+    ctx: discord.ApplicationContext,
+    role: discord.Option(discord.Role, "The role to assign when someone clicks 'Join' on $hire") # type: ignore
+):
+    await set_hire_role_function(ctx, role)
+
+@bot.command(name="sethirerole")
+async def set_hire_role_prefix(ctx, role: discord.Role):
+    await set_hire_role_function(ctx, role)
+
+async def set_hire_role_function(ctx, role):
+    author = ctx.author if hasattr(ctx, 'author') else ctx.user
+    if author.id not in AUTHORIZED_USERS:
+        msg = "❌ You are not authorized to use this command!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config:
+        config[guild_id] = {}
+    
+    config[guild_id]['hire_role_id'] = role.id
+    save_config(config)
+    
+    embed = discord.Embed(
+        title="✅ Hire Role Set",
+        description=f"**Hire Role:** {role.mention}\n**Role ID:** {role.id}\n\nThis role will be given to users who click 'Join' on the $hire message.",
+        color=discord.Color.green()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= CREATEPANEL COMMAND =============
+@bot.slash_command(name="createpanel", description="Create a customizable ticket panel")
+async def create_panel_slash(
+    ctx: discord.ApplicationContext,
+    title: discord.Option(str, "Panel title", default="🎫 Support Ticket System"), # type: ignore
+    description: discord.Option(str, "Panel description", default="Need help? Click the button below to create a support ticket!"), # type: ignore
+    button_label: discord.Option(str, "Button label", default="Create Ticket"), # type: ignore
+    button_emoji: discord.Option(str, "Button emoji", default="🎫"), # type: ignore
+    color: discord.Option(str, "Embed color (hex code)", default="#5865F2") # type: ignore
+):
+    await create_panel_function(ctx, title, description, button_label, button_emoji, color)
+
+@bot.command(name="createpanel")
+async def create_panel_prefix(ctx, title="🎫 Support Ticket System", description="Need help? Click the button below to create a support ticket!", button_label="Create Ticket", button_emoji="🎫", color="#5865F2"):
+    await create_panel_function(ctx, title, description, button_label, button_emoji, color)
+
+async def create_panel_function(ctx, title, description, button_label, button_emoji, color):
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config or 'category_id' not in config[guild_id]:
+        msg = "❌ Please set up the ticket system first using `/setup`"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    try:
+        color_value = int(color.replace("#", ""), 16)
+    except:
+        color_value = 0x5865F2
+    
+    panel_data = {
+        'title': title,
+        'description': description,
+        'button_label': button_label,
+        'button_emoji': button_emoji,
+        'color': color_value
+    }
+    
+    embed = discord.Embed(
+        title=title,
+        description=description,
+        color=color_value
+    )
+    embed.set_footer(text=f"Click '{button_label}' to get started")
+    
+    view = TicketPanelView()
+    view.children[0].label = button_label
+    view.children[0].emoji = button_emoji
+    
+    message = await ctx.channel.send(embed=embed, view=view)
+    
+    if 'panels' not in config[guild_id]:
+        config[guild_id]['panels'] = []
+    config[guild_id]['panels'].append({
+        'message_id': message.id,
+        'channel_id': ctx.channel.id,
+        **panel_data
+    })
+    save_config(config)
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond("✅ Ticket panel created successfully!", ephemeral=True)
+    else:
+        await ctx.send("✅ Ticket panel created successfully!")
+
+# ============= PANEL COMMAND =============
+@bot.slash_command(name="panel", description="Send a default ticket panel to the current channel")
+async def panel_slash(ctx: discord.ApplicationContext):
+    await panel_function(ctx)
+
+@bot.command(name="panel")
+async def panel_prefix(ctx):
+    await panel_function(ctx)
+
+async def panel_function(ctx):
+    guild_id = str(ctx.guild.id)
+    
+    if guild_id not in config or 'category_id' not in config[guild_id]:
+        msg = "❌ Please set up the ticket system first using `/setup`"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    embed = discord.Embed(
+        title=f"🎫 Middleman Request",
+        description="Found a trade and would like to ensure a safe trading experience? See below.\n\n"
+                   "**Trade Details:**\n"
+                   "• Item/Currency from trader 1: eg. MFR Parrot in ADM\n"
+                   "• Item/Currency from trader 2: eg. 100$\n\n"
+                   "**Trade Agreement:**\n"
+                   "• Both parties have agreed to the trade details\n"
+                   "• Ready to proceed using middle man service\n\n"
+                   "**Important Notes:**\n"
+                   "• Both users must agree before submitting\n"
+                   "• Fake/troll tickets will result in consequences\n"
+                   "• Be specific – vague terms are not accepted\n"
+                   "• Follow Discord TOS and server guidelines",
+        color=discord.Color.blurple()
+    )
+    
+    # Set the server icon as the embed image (large display)
+    if ctx.guild.icon:
+        embed.set_image(url=ctx.guild.icon.url)
+    
+    embed.set_footer(text="Click 'Create Ticket' to get started")
+    
+    view = TicketPanelView()
+    await ctx.channel.send(embed=embed, view=view)
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond("✅ Ticket panel created!", ephemeral=True)
+    else:
+        await ctx.send("✅ Ticket panel created!")
+
+# ============= CLAIM COMMAND =============
+@bot.slash_command(name="claim", description="Claim an unclaimed ticket")
+async def claim_slash(ctx: discord.ApplicationContext):
+    await claim_function(ctx)
+
+@bot.command(name="claim")
+async def claim_prefix(ctx):
+    await claim_function(ctx)
+
+async def claim_function(ctx):
+    if not ctx.channel.topic or not ctx.channel.topic.startswith("Ticket for"):
+        msg = "❌ This command can only be used in ticket channels!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    if "Claimed by" in ctx.channel.topic:
+        msg = "❌ This ticket is already claimed! Use `/unclaim` first."
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    guild_id = str(ctx.guild.id)
+    claim_roles = get_all_claim_roles(ctx.guild, guild_id)
+    
+    author = ctx.author if hasattr(ctx, 'author') else ctx.user
+    
+    if not user_can_claim(author, guild_id, claim_roles):
+        msg = "❌ Only authorized staff members can claim tickets!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    user_id = ctx.channel.topic.replace("Ticket for ", "").strip()
+    ticket_creator = ctx.guild.get_member(int(user_id))
+    
+    other_trader = None
+    for member in ctx.channel.members:
+        is_staff = any(role in claim_roles for role in member.roles) or is_owner(member.id)
+        
+        if member != ticket_creator and member != ctx.guild.me and member != author and not is_staff:
+            other_trader = member
+            break
+    
+    overwrites = {
+        ctx.guild.default_role: discord.PermissionOverwrite(read_messages=False),
+        ticket_creator: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        author: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        ctx.guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True)
+    }
+    
+    if other_trader:
+        overwrites[other_trader] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+    
+    await ctx.channel.edit(
+        overwrites=overwrites,
+        topic=f"Ticket for {user_id} - Claimed by {author.id}"
+    )
+    
+    embed = discord.Embed(
+        title="✋ Ticket Claimed",
+        description=f"This ticket has been claimed by {author.mention}!\n\nThe channel is now locked to only the traders and the assigned staff member.",
+        color=discord.Color.green()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= UNCLAIM COMMAND =============
+@bot.slash_command(name="unclaim", description="Unclaim a ticket")
+async def unclaim_slash(ctx: discord.ApplicationContext):
+    await unclaim_function(ctx)
+
+@bot.command(name="unclaim")
+async def unclaim_prefix(ctx):
+    await unclaim_function(ctx)
+
+async def unclaim_function(ctx):
+    if not ctx.channel.topic or not ctx.channel.topic.startswith("Ticket for"):
+        msg = "❌ This command can only be used in ticket channels!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    if "Claimed by" not in ctx.channel.topic:
+        msg = "❌ This ticket is not claimed!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    guild_id = str(ctx.guild.id)
+    claim_roles = get_all_claim_roles(ctx.guild, guild_id)
+    
+    author = ctx.author if hasattr(ctx, 'author') else ctx.user
+    
+    if not user_can_claim(author, guild_id, claim_roles):
+        msg = "❌ Only authorized staff members can unclaim tickets!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    user_id = ctx.channel.topic.split("Claimed by")[0].replace("Ticket for", "").strip().replace("-", "").strip()
+    ticket_creator = ctx.guild.get_member(int(user_id))
+    
+    other_trader = None
+    for member in ctx.channel.members:
+        is_staff = any(role in claim_roles for role in member.roles) or is_owner(member.id)
+        
+        if member != ticket_creator and member != ctx.guild.me and not is_staff:
+            other_trader = member
+            break
+    
+    overwrites = {
+        ctx.guild.default_role: discord.PermissionOverwrite(read_messages=False),
+        ticket_creator: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        ctx.guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True)
+    }
+    
+    # Add all claim roles to overwrites
+    for role in claim_roles:
+        overwrites[role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+    
+    if other_trader:
+        overwrites[other_trader] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+    
+    await ctx.channel.edit(
+        overwrites=overwrites,
+        topic=f"Ticket for {user_id}"
+    )
+    
+    embed = discord.Embed(
+        title="🔓 Ticket Unclaimed",
+        description=f"This ticket has been unclaimed by {author.mention}!\n\nThe ticket is now available for other staff members to claim.",
+        color=discord.Color.orange()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= TRANSFER COMMAND =============
+@bot.slash_command(name="transfer", description="Transfer ticket to another staff member")
+async def transfer_slash(
+    ctx: discord.ApplicationContext,
+    member: discord.Option(discord.Member, "The staff member to transfer this ticket to") # type: ignore
+):
+    await transfer_function(ctx, member)
+
+@bot.command(name="transfer")
+async def transfer_prefix(ctx, member: discord.Member):
+    await transfer_function(ctx, member)
+
+async def transfer_function(ctx, member):
+    if not ctx.channel.topic or not ctx.channel.topic.startswith("Ticket for"):
+        msg = "❌ This command can only be used in ticket channels!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    if "Claimed by" not in ctx.channel.topic:
+        msg = "❌ This ticket is not claimed! Use `/unclaim` first or claim it."
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    guild_id = str(ctx.guild.id)
+    claim_roles = get_all_claim_roles(ctx.guild, guild_id)
+    
+    author = ctx.author if hasattr(ctx, 'author') else ctx.user
+    
+    if not user_can_claim(author, guild_id, claim_roles):
+        msg = "❌ Only authorized staff members can transfer tickets!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    user_id = ctx.channel.topic.split("Claimed by")[0].replace("Ticket for", "").strip().replace("-", "").strip()
+    ticket_creator = ctx.guild.get_member(int(user_id))
+    
+    other_trader = None
+    for m in ctx.channel.members:
+        is_staff = any(role in claim_roles for role in m.roles) or is_owner(m.id)
+        
+        if m != ticket_creator and m != ctx.guild.me and not is_staff:
+            other_trader = m
+            break
+    
+    overwrites = {
+        ctx.guild.default_role: discord.PermissionOverwrite(read_messages=False),
+        ticket_creator: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        member: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        ctx.guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True)
+    }
+    
+    if other_trader:
+        overwrites[other_trader] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+    
+    await ctx.channel.edit(
+        overwrites=overwrites,
+        topic=f"Ticket for {user_id} - Claimed by {member.id}"
+    )
+    
+    embed = discord.Embed(
+        title="🔄 Ticket Transferred",
+        description=f"This ticket has been transferred from {author.mention} to {member.mention}!",
+        color=discord.Color.blue()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+# ============= ADD COMMAND =============
+@bot.slash_command(name="add", description="Add a user to the ticket")
+async def add_slash(
+    ctx: discord.ApplicationContext,
+    user: discord.Option(discord.Member, "The user to add to this ticket") # type: ignore
+):
+    await add_function(ctx, user)
+
+@bot.command(name="add")
+async def add_prefix(ctx, user: discord.Member):
+    await add_function(ctx, user)
+
+async def add_function(ctx, user):
+    if not ctx.channel.topic or not ctx.channel.topic.startswith("Ticket for"):
+        msg = "❌ This command can only be used in ticket channels!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    guild_id = str(ctx.guild.id)
+    claim_roles = get_all_claim_roles(ctx.guild, guild_id)
+    
+    author = ctx.author if hasattr(ctx, 'author') else ctx.user
+    
+    # Check if user has permission (staff or ticket creator)
+    user_id_from_topic = ctx.channel.topic.split("Claimed by")[0].replace("Ticket for", "").strip().replace("-", "").strip()
+    ticket_creator = ctx.guild.get_member(int(user_id_from_topic))
+    
+    is_staff = user_can_claim(author, guild_id, claim_roles)
+    is_creator = author.id == ticket_creator.id if ticket_creator else False
+    
+    if not is_staff and not is_creator:
+        msg = "❌ Only staff members or the ticket creator can add users to tickets!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    # Check if user is already in the ticket
+    if user in ctx.channel.members:
+        msg = f"❌ {user.mention} is already in this ticket!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    # Add user to the ticket
+    await ctx.channel.set_permissions(user, read_messages=True, send_messages=True)
+    
+    embed = discord.Embed(
+        title="➕ User Added to Ticket",
+        description=f"{user.mention} has been added to this ticket by {author.mention}!",
+        color=discord.Color.green()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+
+async def generate_transcript(channel):
+    """Generate a beautiful HTML transcript of the ticket"""
+    messages = []
+    async for message in channel.history(limit=None, oldest_first=True):
+        timestamp = message.created_at.strftime("%Y-%m-%d %H:%M:%S")
+        author_name = f"{message.author.name}#{message.author.discriminator}" if message.author.discriminator != "0" else message.author.name
+        avatar_url = message.author.display_avatar.url if message.author.display_avatar else "https://cdn.discordapp.com/embed/avatars/0.png"
+        content = message.content if message.content else ""
+        
+        embeds_html = ""
+        if message.embeds:
+            for embed in message.embeds:
+                embed_color = f"#{embed.color.value:06x}" if embed.color else "#5865F2"
+                embeds_html += f'''
+                <div class="embed" style="border-left: 4px solid {embed_color};">
+                    {f'<div class="embed-title">{embed.title}</div>' if embed.title else ''}
+                    {f'<div class="embed-description">{embed.description}</div>' if embed.description else ''}
+                </div>
+                '''
+        
+        attachments_html = ""
+        if message.attachments:
+            for attachment in message.attachments:
+                if attachment.content_type and attachment.content_type.startswith('image/'):
+                    attachments_html += f'<div class="attachment"><img src="{attachment.url}" alt="{attachment.filename}" class="attachment-image"></div>'
+                else:
+                    attachments_html += f'<div class="attachment">📎 <a href="{attachment.url}">{attachment.filename}</a></div>'
+        
+        messages.append({
+            'timestamp': timestamp,
+            'author': author_name,
+            'avatar': avatar_url,
+            'content': content,
+            'embeds': embeds_html,
+            'attachments': attachments_html
+        })
+    
+    html_content = f'''
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ticket Transcript - {channel.name}</title>
+    <style>
+        * {{
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }}
+        
+        body {{
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #36393f;
+            color: #dcddde;
+            padding: 20px;
+        }}
+        
+        .container {{
+            max-width: 1200px;
+            margin: 0 auto;
+            background: #2f3136;
+            border-radius: 8px;
+            padding: 30px;
+            box-shadow: 0 4px 10px rgba(0, 0, 0, 0.3);
+        }}
+        
+        .header {{
+            text-align: center;
+            padding: 20px;
+            border-bottom: 2px solid #5865F2;
+            margin-bottom: 30px;
+        }}
+        
+        .header h1 {{
+            color: #5865F2;
+            font-size: 2em;
+            margin-bottom: 10px;
+        }}
+        
+        .header p {{
+            color: #b9bbbe;
+            font-size: 0.9em;
+        }}
+        
+        .message {{
+            display: flex;
+            padding: 15px;
+            margin-bottom: 15px;
+            border-radius: 5px;
+            background: #40444b;
+            transition: background 0.2s;
+        }}
+        
+        .message:hover {{
+            background: #42464d;
+        }}
+        
+        .avatar {{
+            width: 50px;
+            height: 50px;
+            border-radius: 50%;
+            margin-right: 15px;
+            flex-shrink: 0;
+        }}
+        
+        .message-content {{
+            flex: 1;
+        }}
+        
+        .message-header {{
+            display: flex;
+            align-items: baseline;
+            margin-bottom: 5px;
+        }}
+        
+        .author {{
+            font-weight: 600;
+            color: #ffffff;
+            margin-right: 10px;
+        }}
+        
+        .timestamp {{
+            font-size: 0.75em;
+            color: #72767d;
+        }}
+        
+        .text {{
+            color: #dcddde;
+            line-height: 1.5;
+            word-wrap: break-word;
+        }}
+        
+        .embed {{
+            background: #2f3136;
+            border-radius: 4px;
+            padding: 12px 16px;
+            margin-top: 10px;
+            max-width: 520px;
+        }}
+        
+        .embed-title {{
+            font-weight: 600;
+            color: #ffffff;
+            margin-bottom: 8px;
+        }}
+        
+        .embed-description {{
+            color: #dcddde;
+            line-height: 1.5;
+        }}
+        
+        .attachment {{
+            margin-top: 10px;
+        }}
+        
+        .attachment-image {{
+            max-width: 400px;
+            max-height: 300px;
+            border-radius: 4px;
+            cursor: pointer;
+        }}
+        
+        .attachment a {{
+            color: #00b0f4;
+            text-decoration: none;
+        }}
+        
+        .attachment a:hover {{
+            text-decoration: underline;
+        }}
+        
+        .footer {{
+            text-align: center;
+            padding: 20px;
+            margin-top: 30px;
+            border-top: 2px solid #5865F2;
+            color: #72767d;
+            font-size: 0.9em;
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🎫 Ticket Transcript</h1>
+            <p><strong>Channel:</strong> #{channel.name}</p>
+            <p><strong>Generated:</strong> {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}</p>
+        </div>
+        
+        <div class="messages">
+'''
+    
+    for msg in messages:
+        html_content += f'''
+            <div class="message">
+                <img src="{msg['avatar']}" alt="{msg['author']}" class="avatar">
+                <div class="message-content">
+                    <div class="message-header">
+                        <span class="author">{msg['author']}</span>
+                        <span class="timestamp">{msg['timestamp']}</span>
+                    </div>
+                    {f'<div class="text">{msg["content"]}</div>' if msg['content'] else ''}
+                    {msg['embeds']}
+                    {msg['attachments']}
+                </div>
+            </div>
+'''
+    
+    html_content += f'''
+        </div>
+        
+        <div class="footer">
+            <p>End of transcript • Total messages: {len(messages)}</p>
+        </div>
+    </div>
+</body>
+</html>
+'''
+    
+    return html_content
+
+class TradeInfoModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Ticket Information")
+        
+        self.add_item(discord.ui.InputText(
+            label="What's the trade?",
+            placeholder="Describe what you're trading (e.g., Roblox items for Robux)",
+            style=discord.InputTextStyle.paragraph,
+            required=True
+        ))
+        
+        self.add_item(discord.ui.InputText(
+            label="Who is the other trader?",
+            placeholder="@username or user ID",
+            style=discord.InputTextStyle.short,
+            required=True
+        ))
+    
+    async def callback(self, interaction: discord.Interaction):
+        guild_id = str(interaction.guild.id)
+        
+        if guild_id not in config:
+            await interaction.response.send_message("❌ Ticket system is not set up!", ephemeral=True)
+            return
+        
+        category = interaction.guild.get_channel(config[guild_id]['category_id'])
+        staff_role = interaction.guild.get_role(config[guild_id]['staff_role_id'])
+        
+        if not category or not staff_role:
+            await interaction.response.send_message("❌ Configuration error. Please contact an administrator.", ephemeral=True)
+            return
+        
+        trade_info = self.children[0].value
+        other_trader_input = self.children[1].value.strip()
+        
+        other_trader = None
+        
+        # Try to parse mention format first
+        if other_trader_input.startswith('<@') and other_trader_input.endswith('>'):
+            user_id_str = other_trader_input.replace('<@', '').replace('>', '').replace('!', '').replace('&', '')
+            try:
+                other_trader = interaction.guild.get_member(int(user_id_str))
+            except:
+                pass
+        
+        # Try direct user ID
+        if not other_trader:
+            try:
+                user_id_num = int(other_trader_input.strip())
+                other_trader = interaction.guild.get_member(user_id_num)
+            except:
+                pass
+        
+        # Try username search (case insensitive)
+        if not other_trader:
+            search_term = other_trader_input.lower().strip()
+            for member in interaction.guild.members:
+                # Check username
+                if member.name.lower() == search_term:
+                    other_trader = member
+                    break
+                # Check display name
+                if member.display_name.lower() == search_term:
+                    other_trader = member
+                    break
+                # Check if it's a partial match
+                if search_term in member.name.lower() or search_term in member.display_name.lower():
+                    other_trader = member
+                    break
+        
+        claim_roles = get_all_claim_roles(interaction.guild, guild_id)
+        
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+            interaction.guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True)
+        }
+        
+        # Add all claim roles to overwrites
+        for role in claim_roles:
+            overwrites[role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+        
+        if other_trader:
+            overwrites[other_trader] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+        
+        ticket_count = len([ch for ch in category.channels if ch.topic and str(interaction.user.id) in ch.topic])
+        ticket_channel = await category.create_text_channel(
+            name=f"ticket-{interaction.user.name}-{ticket_count + 1}",
+            topic=f"Ticket for {interaction.user.id}",
+            overwrites=overwrites
+        )
+        
+        embed = discord.Embed(
+            title=f"🎫 Ticket Created",
+            description=f"Welcome {interaction.user.mention}!\n\nPlease wait while our staff team assists you.",
+            color=discord.Color.blue()
+        )
+        embed.add_field(name="📋 Trade Information", value=trade_info, inline=False)
+        
+        # Build mention text with all claim roles
+        mention_parts = [interaction.user.mention]
+        
+        if other_trader:
+            embed.add_field(name="👥 Other Trader", value=other_trader.mention, inline=False)
+            mention_parts.append(other_trader.mention)
+        else:
+            embed.add_field(name="👥 Other Trader", value=f"{other_trader_input} (not found - please add manually)", inline=False)
+        
+        # Mention all claim roles
+        for role in claim_roles:
+            mention_parts.append(role.mention)
+        
+        mention_text = " ".join(mention_parts)
+        
+        embed.set_footer(text=f"Ticket opened by {interaction.user}")
+        
+        view = InitialTicketView()
+        await ticket_channel.send(mention_text, embed=embed, view=view)
+        
+        if other_trader:
+            success_embed = discord.Embed(
+                title="✅ Other Trader Added",
+                description=f"{other_trader.mention} has been automatically added to this ticket!",
+                color=discord.Color.green()
+            )
+            await ticket_channel.send(embed=success_embed)
+        
+        await interaction.response.send_message(f"✅ Ticket created: {ticket_channel.mention}", ephemeral=True)
+
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+    
+    @discord.ui.button(label="Create Ticket", style=discord.ButtonStyle.green, emoji="🎫", custom_id="create_ticket")
+    async def create_ticket(self, button: discord.ui.Button, interaction: discord.Interaction):
+        modal = TradeInfoModal()
+        await interaction.response.send_modal(modal)
+
+class InitialTicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+    
+    @discord.ui.button(label="Claim Ticket", style=discord.ButtonStyle.green, emoji="✋", custom_id="initial_claim_ticket")
+    async def claim_ticket(self, button: discord.ui.Button, interaction: discord.Interaction):
+        guild_id = str(interaction.guild.id)
+        
+        claim_roles = get_all_claim_roles(interaction.guild, guild_id)
+        
+        if not claim_roles and not is_owner(interaction.user.id):
+            await interaction.response.send_message("❌ Claim role not configured! Use `/setclaimrole` first.", ephemeral=True)
+            return
+        
+        if not user_can_claim(interaction.user, guild_id, claim_roles):
+            await interaction.response.send_message("❌ Only authorized staff members can claim tickets!", ephemeral=True)
+            return
+        
+        if not interaction.channel.topic or not interaction.channel.topic.startswith("Ticket for"):
+            await interaction.response.send_message("❌ This is not a ticket channel!", ephemeral=True)
+            return
+        
+        if "Claimed by" in interaction.channel.topic:
+            await interaction.response.send_message("❌ This ticket has already been claimed!", ephemeral=True)
+            return
+        
+        user_id = interaction.channel.topic.replace("Ticket for ", "").strip()
+        ticket_creator = interaction.guild.get_member(int(user_id))
+        
+        other_trader = None
+        for member in interaction.channel.members:
+            is_staff = any(role in claim_roles for role in member.roles) or is_owner(member.id)
+            
+            if member != ticket_creator and member != interaction.guild.me and member != interaction.user and not is_staff:
+                other_trader = member
+                break
+        
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            ticket_creator: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+            interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+            interaction.guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True)
+        }
+        
+        if other_trader:
+            overwrites[other_trader] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+        
+        await interaction.channel.edit(
+            overwrites=overwrites,
+            topic=f"Ticket for {user_id} - Claimed by {interaction.user.id}"
+        )
+        
+        embed = discord.Embed(
+            title="✋ Ticket Claimed",
+            description=f"This ticket has been claimed by {interaction.user.mention}!\n\nThe channel is now locked to only the traders and the assigned staff member.",
+            color=discord.Color.green()
+        )
+        
+        await interaction.response.send_message(embed=embed)
+    
+    @discord.ui.button(label="Close Ticket", style=discord.ButtonStyle.red, emoji="🔒", custom_id="initial_close_ticket")
+    async def close_ticket(self, button: discord.ui.Button, interaction: discord.Interaction):
+        if not interaction.channel.topic or not interaction.channel.topic.startswith("Ticket for"):
+            await interaction.response.send_message("❌ This is not a ticket channel!", ephemeral=True)
+            return
+        
+        await interaction.response.defer()
+        
+        guild_id = str(interaction.guild.id)
+        transcript_channel_id = config.get(guild_id, {}).get('transcript_channel_id')
+        
+        if transcript_channel_id:
+            transcript_channel = interaction.guild.get_channel(transcript_channel_id)
+            if transcript_channel:
+                try:
+                    transcript = await generate_transcript(interaction.channel)
+                    
+                    file = discord.File(
+                        io.BytesIO(transcript.encode('utf-8')),
+                        filename=f"transcript-{interaction.channel.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.html"
+                    )
+                    
+                    embed = discord.Embed(
+                        title="📜 Ticket Transcript",
+                        description=f"**Ticket:** {interaction.channel.name}\n**Closed By:** {interaction.user.mention}\n**Closed At:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                        color=discord.Color.blue()
+                    )
+                    
+                    await transcript_channel.send(embed=embed, file=file)
+                except Exception as e:
+                    print(f"Error sending transcript: {e}")
+        
+        embed = discord.Embed(
+            title="🔒 Ticket Closed",
+            description=f"This ticket has been closed by {interaction.user.mention}",
+            color=discord.Color.red()
+        )
+        
+        await interaction.followup.send(embed=embed)
+        await interaction.channel.delete(reason=f"Ticket closed by {interaction.user}")
+
+# ============= CLOSE COMMAND =============
+@bot.slash_command(name="close", description="Close the current ticket")
+async def close_slash(ctx: discord.ApplicationContext):
+    await close_function(ctx)
+
+@bot.command(name="close")
+async def close_prefix(ctx):
+    await close_function(ctx)
+
+async def close_function(ctx):
+    if not ctx.channel.topic or not ctx.channel.topic.startswith("Ticket for"):
+        msg = "❌ This command can only be used in ticket channels!"
+        if hasattr(ctx, 'respond'):
+            await ctx.respond(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
+        return
+    
+    if hasattr(ctx, 'defer'):
+        await ctx.defer()
+    
+    guild_id = str(ctx.guild.id)
+    transcript_channel_id = config.get(guild_id, {}).get('transcript_channel_id')
+    
+    if transcript_channel_id:
+        transcript_channel = ctx.guild.get_channel(transcript_channel_id)
+        if transcript_channel:
+            try:
+                transcript = await generate_transcript(ctx.channel)
+                
+                file = discord.File(
+                    io.BytesIO(transcript.encode('utf-8')),
+                    filename=f"transcript-{ctx.channel.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.html"
+                )
+                
+                author = ctx.author if hasattr(ctx, 'author') else ctx.user
+                
+                embed = discord.Embed(
+                    title="📜 Ticket Transcript",
+                    description=f"**Ticket:** {ctx.channel.name}\n**Closed By:** {author.mention}\n**Closed At:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                    color=discord.Color.blue()
+                )
+                
+                await transcript_channel.send(embed=embed, file=file)
+            except Exception as e:
+                print(f"Error sending transcript: {e}")
+    
+    author = ctx.author if hasattr(ctx, 'author') else ctx.user
+    
+    embed = discord.Embed(
+        title="🔒 Ticket Closed",
+        description=f"This ticket has been closed by {author.mention}",
+        color=discord.Color.red()
+    )
+    
+    if hasattr(ctx, 'respond'):
+        await ctx.respond(embed=embed)
+    else:
+        await ctx.send(embed=embed)
+    
+    await ctx.channel.delete(reason=f"Ticket closed by {author}")
+
+@bot.command(name="mminfo")
+async def mminfo(ctx):
+    embed = discord.Embed(
+        title="🤝 Middleman Trading System",
+        description="Learn how our middleman service works to ensure safe trades!",
+        color=discord.Color.gold()
+    )
+    
+    embed.add_field(
+        name="📋 Step 1: Agreement",
+        value="Two users agree to trade.\n*Example: One user wants to trade a game item for PayPal money.*",
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🛡️ Step 2: Contact Middleman",
+        value="They contact a middleman.\n*Usually, this person is a verified staff member or a trusted individual in a Discord server with a reputation for being reliable.*",
+        inline=False
+    )
+    
+    embed.add_field(
+        name="✅ Step 3: Confirmation",
+        value="The middleman joins the chat and confirms both users' agreement – what's being traded, by whom, and the terms.",
+        inline=False
+    )
+    
+    embed.add_field(
+        name="📦 Step 4: Send Items",
+        value="Both traders send their parts to the middleman.\n• Trader A sends the item or account.\n• Trader B sends the money or other item.",
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🔍 Step 5: Verification",
+        value="The middleman verifies both sides.\n*They check if everything matches the agreed deal.*",
+        inline=False
+    )
+    
+    embed.add_field(
+        name="🎁 Step 6: Delivery",
+        value="The middleman delivers to each party.\n*Once verified, the middleman sends the money/item.*",
+        inline=False
+    )
+
+    await ctx.send(embed=embed)
+
+
+   
+(
+bot.run("MTQyNzA0Njc0Mjg4ODgwODUyMA.GZwwWE.4HUybUeDW2v9WMWgBxbR5dGGOhGrjEe3gEmemA")
+)
+
+    
